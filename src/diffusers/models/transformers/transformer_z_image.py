@@ -18,7 +18,6 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.utils.rnn import pad_sequence
 
 from ...configuration_utils import ConfigMixin, register_to_config
 from ...loaders import FromOriginalModelMixin, PeftAdapterMixin
@@ -50,9 +49,8 @@ class TimestepEmbedder(nn.Module):
     @staticmethod
     def timestep_embedding(t, dim, max_period=10000):
         with torch.amp.autocast("cuda", enabled=False):
-            half = dim // 2
             freqs = torch.exp(
-                -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device) / half
+                -math.log(max_period) * torch.arange(start=0, end=dim // 2, dtype=torch.float32, device=t.device) / (dim // 2)
             )
             args = t[:, None].float() * freqs[None]
             embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
@@ -99,9 +97,14 @@ class ZSingleStreamAttnProcessor:
         key = attn.to_k(hidden_states)
         value = attn.to_v(hidden_states)
 
-        query = query.unflatten(-1, (attn.heads, -1))
-        key = key.unflatten(-1, (attn.heads, -1))
-        value = value.unflatten(-1, (attn.heads, -1))
+        # Use view instead of unflatten to avoid complex Shape/Slice ops in ONNX
+        # that produce zero-dim tensors and cause OpenCL backend crashes
+        batch_size = hidden_states.shape[0]
+        seq_len = hidden_states.shape[1]
+        head_dim = query.shape[-1] // attn.heads
+        query = query.view(batch_size, seq_len, attn.heads, head_dim)
+        key = key.view(batch_size, seq_len, attn.heads, head_dim)
+        value = value.view(batch_size, seq_len, attn.heads, head_dim)
 
         # Apply Norms
         if attn.norm_q is not None:
@@ -110,12 +113,37 @@ class ZSingleStreamAttnProcessor:
             key = attn.norm_k(key)
 
         # Apply RoPE
-        def apply_rotary_emb(x_in: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
+        def apply_rotary_emb(x_in: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+            """Apply rotary embedding without using complex dtype.
+
+            Args:
+                x_in: [B, L, H, D], where the last dim stores real/imag parts interleaved.
+                freqs: [B, L, D/2], rotation angles θ for each complex feature.
+
+            This is mathematically equivalent to the original complex implementation
+            (a + i b) * (cosθ + i sinθ)，但完全在实数域中计算，避免 ComplexFloat
+            在 Torch ONNX 导出中的不兼容问题。
+            """
+
             with torch.amp.autocast("cuda", enabled=False):
-                x = torch.view_as_complex(x_in.float().reshape(*x_in.shape[:-1], -1, 2))
-                freqs_cis = freqs_cis.unsqueeze(2)
-                x_out = torch.view_as_real(x * freqs_cis).flatten(3)
-                return x_out.type_as(x_in)  # todo
+                # x_in: [B, L, H, D] where D is even
+                # Split last dim into real/imag pairs using slicing (ONNX-friendly)
+                x = x_in.float()
+                x_real = x[..., 0::2]  # [B, L, H, D/2] - even indices
+                x_imag = x[..., 1::2]  # [B, L, H, D/2] - odd indices
+
+                # freqs: [B, L, D/2] -> 广播到 [B, L, 1, D/2]
+                cos_theta = torch.cos(freqs).unsqueeze(2)
+                sin_theta = torch.sin(freqs).unsqueeze(2)
+
+                out_real = x_real * cos_theta - x_imag * sin_theta
+                out_imag = x_real * sin_theta + x_imag * cos_theta
+
+                # Interleave real and imag back: [B, L, H, D/2] -> [B, L, H, D]
+                # Use stack + reshape with dynamic shape
+                out = torch.stack([out_real, out_imag], dim=-1)  # [B, L, H, D/2, 2]
+                out = out.flatten(-2)  # [B, L, H, D]
+                return out.type_as(x_in)
 
         if freqs_cis is not None:
             query = apply_rotary_emb(query, freqs_cis)
@@ -274,16 +302,26 @@ class RopeEmbedder:
 
     @staticmethod
     def precompute_freqs_cis(dim: List[int], end: List[int], theta: float = 256.0):
-        with torch.device("cpu"):
-            freqs_cis = []
-            for i, (d, e) in enumerate(zip(dim, end)):
-                freqs = 1.0 / (theta ** (torch.arange(0, d, 2, dtype=torch.float64, device="cpu") / d))
-                timestep = torch.arange(e, device=freqs.device, dtype=torch.float64)
-                freqs = torch.outer(timestep, freqs).float()
-                freqs_cis_i = torch.polar(torch.ones_like(freqs), freqs).to(torch.complex64)  # complex64
-                freqs_cis.append(freqs_cis_i)
+        """Precompute RoPE angles on CPU as real tensors.
 
-            return freqs_cis
+        原始实现通过 torch.polar 生成 complex64（cosθ + i sinθ），会在 Torch
+        ONNX 导出时生成 ComplexFloat 常量，当前 exporter 不支持。这里改为
+        只返回实数角度 θ，后续在 ZSingleStreamAttnProcessor.apply_rotary_emb
+        中用 cos/sin 完成等价的旋转，从而完全消除模型中的复数 dtype。
+        """
+
+        with torch.device("cpu"):
+            angles_list = []
+            for i, (d, e) in enumerate(zip(dim, end)):
+                # freqs: [d/2]，每个复数维度的一组基频
+                freqs = 1.0 / (theta ** (torch.arange(0, d, 2, dtype=torch.float64, device="cpu") / d))
+                # timestep: [e]
+                timestep = torch.arange(e, device=freqs.device, dtype=torch.float64)
+                # angles: [e, d/2]，每个时间步对应的旋转角 θ
+                angles = torch.outer(timestep, freqs).float()
+                angles_list.append(angles)
+
+            return angles_list
 
     def __call__(self, ids: torch.Tensor):
         assert ids.ndim == 2
@@ -300,8 +338,8 @@ class RopeEmbedder:
 
         result = []
         for i in range(len(self.axes_dims)):
-            index = ids[:, i]
-            result.append(self.freqs_cis[i][index])
+            index = ids[:, i].long()
+            result.append(self.freqs_cis[i].index_select(0, index))
         return torch.cat(result, dim=-1)
 
 
@@ -458,18 +496,10 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
                 device=device,
             ).flatten(0, 2)
             all_cap_pos_ids.append(cap_padded_pos_ids)
-            # pad mask
-            cap_pad_mask = torch.cat(
-                [
-                    torch.zeros((cap_ori_len,), dtype=torch.bool, device=device),
-                    torch.ones((cap_padding_len,), dtype=torch.bool, device=device),
-                ],
-                dim=0,
-            )
-            all_cap_pad_mask.append(
-                cap_pad_mask if cap_padding_len > 0 else torch.zeros((cap_ori_len,), dtype=torch.bool, device=device)
-            )
-
+            # pad mask - use arange comparison for ONNX dynamic shape compatibility
+            cap_total_len = cap_ori_len + cap_padding_len
+            cap_indices = torch.arange(cap_total_len, dtype=torch.int64, device=device)
+            all_cap_pad_mask.append(cap_indices >= cap_ori_len)
             # padded feature
             cap_padded_feat = torch.cat([cap_feat, cap_feat[-1:].repeat(cap_padding_len, 1)], dim=0)
             all_cap_feats_out.append(cap_padded_feat)
@@ -500,20 +530,11 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
                 ],
                 dim=0,
             )
-            all_image_pos_ids.append(image_padded_pos_ids if image_padding_len > 0 else image_ori_pos_ids)
-            # pad mask
-            image_pad_mask = torch.cat(
-                [
-                    torch.zeros((image_ori_len,), dtype=torch.bool, device=device),
-                    torch.ones((image_padding_len,), dtype=torch.bool, device=device),
-                ],
-                dim=0,
-            )
-            all_image_pad_mask.append(
-                image_pad_mask
-                if image_padding_len > 0
-                else torch.zeros((image_ori_len,), dtype=torch.bool, device=device)
-            )
+            all_image_pos_ids.append(image_padded_pos_ids)
+            # pad mask - use arange comparison for ONNX dynamic shape compatibility
+            image_total_len = image_ori_len + image_padding_len
+            image_indices = torch.arange(image_total_len, dtype=torch.int64, device=device)
+            all_image_pad_mask.append(image_indices >= image_ori_len)
             # padded feature
             image_padded_feat = torch.cat(
                 [image, image[-1:].repeat(image_padding_len, 1)],
@@ -570,13 +591,22 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
         adaln_input = t.type_as(x)
         x[torch.cat(x_inner_pad_mask)] = self.x_pad_token
         x = list(x.split(x_item_seqlens, dim=0))
-        x_freqs_cis = list(self.rope_embedder(torch.cat(x_pos_ids, dim=0)).split([len(_) for _ in x_pos_ids], dim=0))
+        x_freqs_cis = list(self.rope_embedder(torch.cat(x_pos_ids, dim=0)).split(x_item_seqlens, dim=0))
+        # 手动实现等价于 pad_sequence(batch_first=True, padding_value=0.0)，避免 ONNX 中的 aten::pad_sequence
+        x_padded = torch.zeros(
+            (bsz, x_max_item_seqlen, x[0].shape[-1]), dtype=x[0].dtype, device=device
+        )
+        x_freqs_padded = torch.zeros(
+            (bsz, x_max_item_seqlen, x_freqs_cis[0].shape[-1]),
+            dtype=x_freqs_cis[0].dtype,
+            device=device,
+        )
+        for i, seq_len in enumerate(x_item_seqlens):
+            x_padded[i, :seq_len] = x[i]
+            x_freqs_padded[i, :seq_len] = x_freqs_cis[i]
 
-        x = pad_sequence(x, batch_first=True, padding_value=0.0)
-        x_freqs_cis = pad_sequence(x_freqs_cis, batch_first=True, padding_value=0.0)
-        # Clarify the length matches to satisfy Dynamo due to "Symbolic Shape Inference" to avoid compilation errors
-        x_freqs_cis = x_freqs_cis[:, : x.shape[1]]
-
+        x = x_padded
+        x_freqs_cis = x_freqs_padded
         x_attn_mask = torch.zeros((bsz, x_max_item_seqlen), dtype=torch.bool, device=device)
         for i, seq_len in enumerate(x_item_seqlens):
             x_attn_mask[i, :seq_len] = 1
@@ -596,15 +626,22 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
         cap_feats = self.cap_embedder(cap_feats)
         cap_feats[torch.cat(cap_inner_pad_mask)] = self.cap_pad_token
         cap_feats = list(cap_feats.split(cap_item_seqlens, dim=0))
-        cap_freqs_cis = list(
-            self.rope_embedder(torch.cat(cap_pos_ids, dim=0)).split([len(_) for _ in cap_pos_ids], dim=0)
+        cap_freqs_cis = list(self.rope_embedder(torch.cat(cap_pos_ids, dim=0)).split(cap_item_seqlens, dim=0))
+        # 与 x 相同，去掉 pad_sequence 依赖
+        cap_padded = torch.zeros(
+            (bsz, cap_max_item_seqlen, cap_feats[0].shape[-1]), dtype=cap_feats[0].dtype, device=device
         )
+        cap_freqs_padded = torch.zeros(
+            (bsz, cap_max_item_seqlen, cap_freqs_cis[0].shape[-1]),
+            dtype=cap_freqs_cis[0].dtype,
+            device=device,
+        )
+        for i, seq_len in enumerate(cap_item_seqlens):
+            cap_padded[i, :seq_len] = cap_feats[i]
+            cap_freqs_padded[i, :seq_len] = cap_freqs_cis[i]
 
-        cap_feats = pad_sequence(cap_feats, batch_first=True, padding_value=0.0)
-        cap_freqs_cis = pad_sequence(cap_freqs_cis, batch_first=True, padding_value=0.0)
-        # Clarify the length matches to satisfy Dynamo due to "Symbolic Shape Inference" to avoid compilation errors
-        cap_freqs_cis = cap_freqs_cis[:, : cap_feats.shape[1]]
-
+        cap_feats = cap_padded
+        cap_freqs_cis = cap_freqs_padded
         cap_attn_mask = torch.zeros((bsz, cap_max_item_seqlen), dtype=torch.bool, device=device)
         for i, seq_len in enumerate(cap_item_seqlens):
             cap_attn_mask[i, :seq_len] = 1
@@ -627,9 +664,23 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
         unified_item_seqlens = [a + b for a, b in zip(cap_item_seqlens, x_item_seqlens)]
         assert unified_item_seqlens == [len(_) for _ in unified]
         unified_max_item_seqlen = max(unified_item_seqlens)
+        # 同样手动 padding，替代 pad_sequence
+        unified_padded = torch.zeros(
+            (bsz, unified_max_item_seqlen, unified[0].shape[-1]),
+            dtype=unified[0].dtype,
+            device=device,
+        )
+        unified_freqs_padded = torch.zeros(
+            (bsz, unified_max_item_seqlen, unified_freqs_cis[0].shape[-1]),
+            dtype=unified_freqs_cis[0].dtype,
+            device=device,
+        )
+        for i, seq_len in enumerate(unified_item_seqlens):
+            unified_padded[i, :seq_len] = unified[i]
+            unified_freqs_padded[i, :seq_len] = unified_freqs_cis[i]
 
-        unified = pad_sequence(unified, batch_first=True, padding_value=0.0)
-        unified_freqs_cis = pad_sequence(unified_freqs_cis, batch_first=True, padding_value=0.0)
+        unified = unified_padded
+        unified_freqs_cis = unified_freqs_padded
         unified_attn_mask = torch.zeros((bsz, unified_max_item_seqlen), dtype=torch.bool, device=device)
         for i, seq_len in enumerate(unified_item_seqlens):
             unified_attn_mask[i, :seq_len] = 1
@@ -644,10 +695,207 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
                 unified = layer(unified, unified_attn_mask, unified_freqs_cis, adaln_input)
 
         unified = self.all_final_layer[f"{patch_size}-{f_patch_size}"](unified, adaln_input)
-        unified = list(unified.unbind(dim=0))
-        x = self.unpatchify(unified, x_size, patch_size, f_patch_size)
+        # 避免在 ONNX 导出中生成 aten.unbind 节点，使用显式下标切片实现等价行为
+        bsz = unified.shape[0]
+        unified_list = [unified[i] for i in range(bsz)]
+        x = self.unpatchify(unified_list, x_size, patch_size, f_patch_size)
 
         if not return_dict:
             return (x,)
 
         return Transformer2DModelOutput(sample=x)
+
+    def forward_single(
+        self,
+        image: torch.Tensor,
+        t: torch.Tensor,
+        cap_feat: torch.Tensor,
+        patch_size: int = 2,
+        f_patch_size: int = 1,
+    ):
+        """ONNX-friendly forward for batch_size=1, avoiding dynamic-shape padding.
+
+        This method is designed for ONNX export where batch_size=1 and we want
+        to avoid torch.zeros with dynamic shapes that get traced as constants.
+
+        Args:
+            image: [C, F, H, W] single image latent (not batched)
+            t: [1] timestep tensor
+            cap_feat: [seq, dim] single caption features (not batched)
+            patch_size: spatial patch size (default 2)
+            f_patch_size: frame patch size (default 1)
+
+        Returns:
+            output: [C, F, H, W] single output (not batched)
+        """
+        assert patch_size in self.all_patch_size
+        assert f_patch_size in self.all_f_patch_size
+
+        device = image.device
+        pH = pW = patch_size
+        pF = f_patch_size
+
+        # Timestep embedding
+        t_scaled = t * self.t_scale
+        t_emb = self.t_embedder(t_scaled)
+
+        # Process caption
+        cap_ori_len = cap_feat.shape[0]
+        cap_padding_len = (-cap_ori_len) % SEQ_MULTI_OF
+        cap_total_len = cap_ori_len + cap_padding_len
+
+        # Caption position ids
+        cap_pos_ids = self.create_coordinate_grid(
+            size=(cap_total_len, 1, 1),
+            start=(1, 0, 0),
+            device=device,
+        ).flatten(0, 2)
+
+        # Caption pad mask (dynamic, ONNX-friendly)
+        cap_indices = torch.arange(cap_total_len, dtype=torch.int64, device=device)
+        cap_pad_mask = cap_indices >= cap_ori_len
+
+        # Pad caption features
+        if cap_padding_len > 0:
+            cap_feat_padded = torch.cat(
+                [cap_feat, cap_feat[-1:].expand(cap_padding_len, -1)],
+                dim=0,
+            )
+        else:
+            cap_feat_padded = cap_feat
+
+        # Process image
+        C, F, H, W = image.shape
+        F_tokens, H_tokens, W_tokens = F // pF, H // pH, W // pW
+
+        image_tokens = image.view(C, F_tokens, pF, H_tokens, pH, W_tokens, pW)
+        image_tokens = image_tokens.permute(1, 3, 5, 2, 4, 6, 0).reshape(
+            F_tokens * H_tokens * W_tokens, pF * pH * pW * C
+        )
+
+        image_ori_len = image_tokens.shape[0]
+        image_padding_len = (-image_ori_len) % SEQ_MULTI_OF
+        image_total_len = image_ori_len + image_padding_len
+
+        # Image position ids
+        image_ori_pos_ids = self.create_coordinate_grid(
+            size=(F_tokens, H_tokens, W_tokens),
+            start=(cap_total_len + 1, 0, 0),
+            device=device,
+        ).flatten(0, 2)
+
+        if image_padding_len > 0:
+            image_padding_pos_ids = self.create_coordinate_grid(
+                size=(1, 1, 1),
+                start=(0, 0, 0),
+                device=device,
+            ).flatten(0, 2).expand(image_padding_len, -1)
+            image_pos_ids = torch.cat([image_ori_pos_ids, image_padding_pos_ids], dim=0)
+        else:
+            image_pos_ids = image_ori_pos_ids
+
+        # Image pad mask (dynamic, ONNX-friendly)
+        image_indices = torch.arange(image_total_len, dtype=torch.int64, device=device)
+        image_pad_mask = image_indices >= image_ori_len
+
+        # Pad image tokens
+        if image_padding_len > 0:
+            image_tokens_padded = torch.cat(
+                [image_tokens, image_tokens[-1:].expand(image_padding_len, -1)],
+                dim=0,
+            )
+        else:
+            image_tokens_padded = image_tokens
+
+        # Embed image tokens
+        x = self.all_x_embedder[f"{patch_size}-{f_patch_size}"](image_tokens_padded)
+
+        # Apply pad token using torch.where (ONNX-friendly, avoids NonZero+ScatterND)
+        adaln_input = t_emb.type_as(x)
+        x = torch.where(image_pad_mask.unsqueeze(-1), self.x_pad_token, x)
+
+        # Compute RoPE for image
+        x_freqs_cis = self.rope_embedder(image_pos_ids)
+
+        # Add batch dimension for transformer layers: [seq, dim] -> [1, seq, dim]
+        x = x.unsqueeze(0)
+        x_freqs_cis = x_freqs_cis.unsqueeze(0)
+
+        # Attention mask for image (all valid positions)
+        x_attn_mask = ~image_pad_mask.unsqueeze(0)  # [1, seq]
+
+        # Noise refiner
+        for layer in self.noise_refiner:
+            x = layer(x, x_attn_mask, x_freqs_cis, adaln_input)
+
+        # Embed caption
+        cap_feat_emb = self.cap_embedder(cap_feat_padded)
+        # Apply pad token using torch.where (ONNX-friendly, avoids NonZero+ScatterND)
+        cap_feat_emb = torch.where(cap_pad_mask.unsqueeze(-1), self.cap_pad_token, cap_feat_emb)
+
+        # Compute RoPE for caption
+        cap_freqs_cis = self.rope_embedder(cap_pos_ids)
+
+        # Add batch dimension
+        cap_feat_emb = cap_feat_emb.unsqueeze(0)
+        cap_freqs_cis = cap_freqs_cis.unsqueeze(0)
+
+        # Attention mask for caption
+        cap_attn_mask = ~cap_pad_mask.unsqueeze(0)  # [1, seq]
+
+        # Context refiner
+        for layer in self.context_refiner:
+            cap_feat_emb = layer(cap_feat_emb, cap_attn_mask, cap_freqs_cis)
+
+        # Unified sequence: [image, caption]
+        # Remove batch dim, concat, add back
+        x_seq = x[0, :image_ori_len]  # [image_ori_len, dim]
+        cap_seq = cap_feat_emb[0, :cap_ori_len]  # [cap_ori_len, dim]
+        unified = torch.cat([x_seq, cap_seq], dim=0)  # [total, dim]
+
+        x_freqs_seq = x_freqs_cis[0, :image_ori_len]
+        cap_freqs_seq = cap_freqs_cis[0, :cap_ori_len]
+        unified_freqs_cis = torch.cat([x_freqs_seq, cap_freqs_seq], dim=0)
+
+        # Pad unified to multiple of SEQ_MULTI_OF
+        unified_ori_len = unified.shape[0]
+        unified_padding_len = (-unified_ori_len) % SEQ_MULTI_OF
+        unified_total_len = unified_ori_len + unified_padding_len
+
+        if unified_padding_len > 0:
+            unified = torch.cat(
+                [unified, unified[-1:].expand(unified_padding_len, -1)],
+                dim=0,
+            )
+            unified_freqs_cis = torch.cat(
+                [unified_freqs_cis, unified_freqs_cis[-1:].expand(unified_padding_len, -1)],
+                dim=0,
+            )
+
+        # Add batch dimension
+        unified = unified.unsqueeze(0)
+        unified_freqs_cis = unified_freqs_cis.unsqueeze(0)
+
+        # Unified attention mask (dynamic, ONNX-friendly)
+        unified_indices = torch.arange(unified_total_len, dtype=torch.int64, device=device)
+        unified_attn_mask = (unified_indices < unified_ori_len).unsqueeze(0)  # [1, seq]
+
+        # Main transformer layers
+        for layer in self.layers:
+            unified = layer(unified, unified_attn_mask, unified_freqs_cis, adaln_input)
+
+        # Final layer
+        unified = self.all_final_layer[f"{patch_size}-{f_patch_size}"](unified, adaln_input)
+
+        # Extract image output (first image_ori_len tokens)
+        output_tokens = unified[0, :image_ori_len]  # [image_ori_len, out_dim]
+
+        # Unpatchify
+        output = (
+            output_tokens
+            .view(F_tokens, H_tokens, W_tokens, pF, pH, pW, self.out_channels)
+            .permute(6, 0, 3, 1, 4, 2, 5)
+            .reshape(self.out_channels, F, H, W)
+        )
+
+        return output
