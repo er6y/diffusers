@@ -755,14 +755,12 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
         cap_indices = torch.arange(cap_total_len, dtype=torch.int64, device=device)
         cap_pad_mask = cap_indices >= cap_ori_len
 
-        # Pad caption features
-        if cap_padding_len > 0:
-            cap_feat_padded = torch.cat(
-                [cap_feat, cap_feat[-1:].expand(cap_padding_len, -1)],
-                dim=0,
-            )
-        else:
-            cap_feat_padded = cap_feat
+        # Pad caption features (ONNX-friendly: always pad then slice)
+        # Pad by SEQ_MULTI_OF to ensure we have enough, then slice to cap_total_len
+        cap_feat_padded = torch.cat(
+            [cap_feat, cap_feat[-1:].expand(SEQ_MULTI_OF, -1)],
+            dim=0,
+        )[:cap_total_len]
 
         # Process image
         C, F, H, W = image.shape
@@ -784,28 +782,23 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
             device=device,
         ).flatten(0, 2)
 
-        if image_padding_len > 0:
-            image_padding_pos_ids = self.create_coordinate_grid(
-                size=(1, 1, 1),
-                start=(0, 0, 0),
-                device=device,
-            ).flatten(0, 2).expand(image_padding_len, -1)
-            image_pos_ids = torch.cat([image_ori_pos_ids, image_padding_pos_ids], dim=0)
-        else:
-            image_pos_ids = image_ori_pos_ids
+        # Image position ids (ONNX-friendly: always pad then slice)
+        image_padding_pos_ids = self.create_coordinate_grid(
+            size=(1, 1, 1),
+            start=(0, 0, 0),
+            device=device,
+        ).flatten(0, 2).expand(SEQ_MULTI_OF, -1)
+        image_pos_ids = torch.cat([image_ori_pos_ids, image_padding_pos_ids], dim=0)[:image_total_len]
 
         # Image pad mask (dynamic, ONNX-friendly)
         image_indices = torch.arange(image_total_len, dtype=torch.int64, device=device)
         image_pad_mask = image_indices >= image_ori_len
 
-        # Pad image tokens
-        if image_padding_len > 0:
-            image_tokens_padded = torch.cat(
-                [image_tokens, image_tokens[-1:].expand(image_padding_len, -1)],
-                dim=0,
-            )
-        else:
-            image_tokens_padded = image_tokens
+        # Pad image tokens (ONNX-friendly: always pad then slice)
+        image_tokens_padded = torch.cat(
+            [image_tokens, image_tokens[-1:].expand(SEQ_MULTI_OF, -1)],
+            dim=0,
+        )[:image_total_len]
 
         # Embed image tokens
         x = self.all_x_embedder[f"{patch_size}-{f_patch_size}"](image_tokens_padded)
@@ -862,15 +855,15 @@ class ZImageTransformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
         unified_padding_len = (-unified_ori_len) % SEQ_MULTI_OF
         unified_total_len = unified_ori_len + unified_padding_len
 
-        if unified_padding_len > 0:
-            unified = torch.cat(
-                [unified, unified[-1:].expand(unified_padding_len, -1)],
-                dim=0,
-            )
-            unified_freqs_cis = torch.cat(
-                [unified_freqs_cis, unified_freqs_cis[-1:].expand(unified_padding_len, -1)],
-                dim=0,
-            )
+        # ONNX-friendly: always pad then slice
+        unified = torch.cat(
+            [unified, unified[-1:].expand(SEQ_MULTI_OF, -1)],
+            dim=0,
+        )[:unified_total_len]
+        unified_freqs_cis = torch.cat(
+            [unified_freqs_cis, unified_freqs_cis[-1:].expand(SEQ_MULTI_OF, -1)],
+            dim=0,
+        )[:unified_total_len]
 
         # Add batch dimension
         unified = unified.unsqueeze(0)
